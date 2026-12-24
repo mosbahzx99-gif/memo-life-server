@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__.'/identity.php';
 final class ApiError extends RuntimeException {}
+final class LoginFailure extends RuntimeException {}
 function ensure($ok,string $why='بيانات غير صالحة',int $code=422):void {
  if (!$ok) throw new ApiError($why,$code);
 }
@@ -31,9 +32,46 @@ function dayValue($s):string{
 function dbtime(int $delta=0):string{return date('Y-m-d H:i:s',time()+$delta);}
 function token():string{return bin2hex(random_bytes(32));}
 function digest(string $s):string{return hash('sha256',$s);}
+function verifyLoginPassword($u,string $email,$password):void{
+ if(!$u){
+   password_verify((string)($password??''),'$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2uheWG/igi.');
+   throw new ApiError('راجع البريد وكلمة المرور',422);
+  }
+  $lockid='login-'.digest($email);
+  query('INSERT INTO memo_storage.objects(object_id,payload) VALUES (?,?) ON DUPLICATE KEY UPDATE object_id=object_id',[$lockid,'{}']);
+  $state=json_decode(query('SELECT payload FROM memo_storage.objects WHERE object_id=? FOR UPDATE',[$lockid])->fetchColumn(),true)?:[];
+  $until=(int)($state['until']??0);
+  if($until>time())throw new LoginFailure('الحساب مقفل مؤقتًا. حاول بعد 10 دقائق',429);
+  if($until) $state=[];
+  if(!$u || !password_verify($password??'',$u['password_hash'])){
+   $count=(int)($state['count']??0)+1;
+   $state=['count'=>$count,'until'=>$count>=5?time()+600:0];
+   query('UPDATE memo_storage.objects SET payload=? WHERE object_id=?',[json_encode($state),$lockid]);
+   throw new LoginFailure($count>=5?'الحساب مقفل مؤقتًا. حاول بعد 10 دقائق':'راجع البريد وكلمة المرور',$count>=5?429:422);
+  }
+  query('DELETE FROM memo_storage.objects WHERE object_id=?',[$lockid]);
+}
+function sendResetMail(string $email,string $code):void{
+ global $cfg;
+ $body=json_encode([
+  'sender'=>['name'=>'Memo Life','email'=>$cfg['brevo_sender']],
+  'to'=>[['email'=>$email]],
+  'subject'=>'Memo Life - Password reset',
+  'textContent'=>"Your password reset code is: ".$code."\n\nThis code expires in 15 minutes. If you did not request it, ignore this email."
+ ],JSON_THROW_ON_ERROR);
+ $context=stream_context_create(['http'=>[
+  'method'=>'POST', 'timeout'=>12, 'follow_location'=>0, 'ignore_errors'=>true,
+  'header'=>"Content-Type: application/json\r\nAccept: application/json\r\napi-key: ".$cfg['brevo_key']."\r\n",
+  'content'=>$body
+ ]]);
+ $response=@file_get_contents('https://api.brevo.com/v3/smtp/email',false,$context);
+ $status=$http_response_header[0]??'';
+ $result=is_string($response)?json_decode($response,true):null;
+ ensure(preg_match('/^HTTP\/\S+ 2\d\d\b/',$status) && is_array($result) && !empty($result['messageId']),'تعذّر إرسال الرمز. حاول مجددًا',503);
+}
 function account(string $action,array $p):array{
  global $cfg;
- $google=in_array($action,['signup','google'],true);
+ $google=$action==='google'||($action==='signup'&&!empty($p['idToken']));
  if($google){
   $identity=googleIdentity($p['idToken']??null);
   if($action==='signup')ensure(strtolower(trim($p['email']??''))===$identity['email'],'اختر حساب Gmail المطابق للبريد المدخل');
@@ -43,18 +81,12 @@ function account(string $action,array $p):array{
  ensure(filter_var($email,FILTER_VALIDATE_EMAIL),'راجع البريد الإلكتروني');
  $u=one('SELECT * FROM users WHERE email=?',[$email]);
  if($action==='forgot'){
-  ensure(empty($cfg['cloud']),'خدمة استعادة كلمة المرور غير مفعلة. استخدم تسجيل الدخول بحساب Google',503);
+  ensure($cfg['brevo_key']!=='' && !preg_match('/[\r\n]/',$cfg['brevo_key']) && filter_var($cfg['brevo_sender'],FILTER_VALIDATE_EMAIL),'خدمة استعادة كلمة المرور غير مفعلة حاليا',503);
   if($u){
-   $code=token();
+   $code=str_pad((string)random_int(0,99999999),8,'0',STR_PAD_LEFT);
    query('DELETE FROM password_resets WHERE email=?',[$email]);
    insertRow('password_resets',['email'=>$email,'token'=>digest($code),'expires_at'=>dbtime(900)]);
-   if($cfg['mail']){
-    ensure(filter_var($cfg['from'],FILTER_VALIDATE_EMAIL),'خدمة البريد غير متاحة حاليا',503);
-    ensure(mail($email,'Memo Life - Password reset',"Reset code (15 min): ".$code,"From: ".$cfg['from']),'تعذر إرسال البريد',503);
-   }else{
-    $file=$cfg['files'].'/reset-'.digest($email).'.txt';
-    ensure(file_put_contents($file,$code,LOCK_EX)!==false,'تعذّر إرسال الرمز',500);
-   }
+   sendResetMail($email,$code);
   }
   return ['ok'=>true];
  }
@@ -64,6 +96,7 @@ function account(string $action,array $p):array{
   ensure(query('DELETE FROM password_resets WHERE id=?',[$r['id']])->rowCount()===1);
   query('UPDATE users SET password_hash=? WHERE id=?',[passHash($p['password']??''),$u['id']]);
   query('DELETE FROM user_sessions WHERE user_id=?',[$u['id']]);
+  query('DELETE FROM memo_storage.objects WHERE object_id=?',['login-'.digest($email)]);
   return ['ok'=>true];
  }
  if($google){
@@ -75,19 +108,22 @@ function account(string $action,array $p):array{
    ensure($action==='google','البريد مسجّل مسبقًا. استخدم تسجيل الدخول',409);
    $id=(int)$u['id'];
   }elseif($u){
-   ensure($action==='signup' && password_verify($p['password']??'',$u['password_hash']),'لربط حساب سابق استخدم نموذج إنشاء الحساب بكلمة مرور التطبيق الحالية',409);
+   if($action==='google' && !array_key_exists('password',$p))return ['needsPassword'=>true];
+   verifyLoginPassword($u,$email,$p['password']??'');
    $id=(int)$u['id'];
-   query('UPDATE users SET phone_number=? WHERE id=?',[mobileLy($p['phone']??''),$id]);
   }else{
-   if($action==='google' && empty($p['phone']))return ['needsPhone'=>true];
    $name=$action==='signup'?$p['name']:$identity['name'];
    $hash=passHash($action==='signup'?$p['password']:token());
-   $id=insertRow('users',['full_name'=>textValue($name,100),'phone_number'=>mobileLy($p['phone']??''),'email'=>$email,'password_hash'=>$hash]);
+   $id=insertRow('users',['full_name'=>textValue($name,100),'email'=>$email,'password_hash'=>$hash]);
    insertRow('user_settings',['user_id'=>$id,'enable_push_notifications'=>0]);
   }
   if(!$stored)query('INSERT INTO memo_storage.objects(object_id,payload) VALUES (?,?)',[$path,json_encode(['id'=>$id,'email'=>$email])]);
+ }elseif($action==='signup'){
+  ensure(!$u,'البريد مسجّل مسبقًا. استخدم تسجيل الدخول',409);
+  $id=insertRow('users',['full_name'=>textValue($p['name']??'',100),'email'=>$email,'password_hash'=>passHash($p['password']??'')]);
+  insertRow('user_settings',['user_id'=>$id,'enable_push_notifications'=>0]);
  }else{
-  ensure($u && password_verify($p['password']??'',$u['password_hash']),'راجع البريد وكلمة المرور');
+  verifyLoginPassword($u,$email,$p['password']??'');
   $id=(int)$u['id'];
  }
  $key=token();
@@ -251,6 +287,9 @@ function dispatch(string $action,array $p,string $key):array{
  try{
   $response=executeApi($action,$p,$key);foreach($cleanup as $file)if(preg_match('/^[a-f0-9]{64}$/D',$file))query('DELETE FROM memo_storage.objects WHERE object_id=?',[$file]);
   $db->commit();
+ }catch(LoginFailure $e){
+  $db->commit();
+  throw new ApiError($e->getMessage(),$e->getCode());
  }catch(Throwable $e){
   if($db->inTransaction())$db->rollBack();
   throw $e;
